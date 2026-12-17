@@ -1,0 +1,141 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Memtly 1.0.7.7: self-hosted photo and video sharing for
+    # events (weddings and similar), formerly WeddingShare.
+    # Packaged unmodified from the official memtly/memtly Docker
+    # Hub image, version pinned 1.0.7.7 for amd64 and arm64
+    # (verified from the Docker Hub API 2026-12-17: amd64
+    # sha256:dc8055ac9cdcd46c61908328712be2ec0fcbad75069e752dda4926317d3afc19,
+    # arm64 sha256:65a304beea0a4932dc38342932ad43e05cf1a816e1300dd33c0cb55dc0c0ce3f;
+    # tag digest sha256:e63d5ee89e3a4574a738011ed4fdb3cceae7a7518a6aa8e3b723d41dd4e8d0e8),
+    # not latest. Licence: GPL-3.0 (upstream LICENSE bundled
+    # verbatim as upstream-LICENSE.txt). This package is not
+    # affiliated with or endorsed by the Memtly project.
+    image: memtly/memtly:1.0.7.7
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Web UI only: <NAS>:19291 (5000 inside the container, the
+    # only published port). The upstream Dockerfile EXPOSEs 5000
+    # and Program.cs listens on http://*:5000; the 8080 in the
+    # official docs is only the host-side mapping example
+    # (-p 8080:5000), not the container port. Plain HTTP, so keep
+    # port 19291 on a trusted LAN only and never expose it
+    # directly to the internet (see the .lang).
+    ports:
+      - "19291:5000"
+    # App data folders (official SQLite compose): config holds
+    # the SQLite database (memtly.db), the DataProtection keys
+    # and the generated first-start credentials file; the other
+    # three hold thumbnails, uploads and custom resources.
+    # ffmpeg is the absolute path the upstream FFmpeg
+    # downloader writes to on first use; mounting it keeps the
+    # download across restarts. temp is the runtime scratch
+    # directory the app creates at startup.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/app/config
+      - /Volume1/DockerAppData/__APP_ID__/thumbnails:/app/thumbnails
+      - /Volume1/DockerAppData/__APP_ID__/uploads:/app/uploads
+      - /Volume1/DockerAppData/__APP_ID__/custom_resources:/app/custom_resources
+      - /Volume1/DockerAppData/__APP_ID__/ffmpeg:/ffmpeg
+      - /Volume1/DockerAppData/__APP_ID__/temp:/app/temp
+    # TITLE and DATABASE_TYPE=sqlite follow the official
+    # "Compose (SQLite)" example. LOGGING_GRAYLOG_ENABLED=false
+    # disables the upstream-default error reporting to
+    # error-reports.memtly.com (see the .lang and README).
+    # ACCOUNT_REGISTRATION_ENABLED=false closes the
+    # upstream-default open registration (see the .lang).
+    # No FORCE_HTTPS: the upstream default (true) only warns
+    # "Failed to determine the https port for redirect" and
+    # still serves plain HTTP 200 (verified live).
+    environment:
+      - TITLE=Memtly
+      - DATABASE_TYPE=sqlite
+      - LOGGING_GRAYLOG_ENABLED=false
+      - ACCOUNT_REGISTRATION_ENABLED=false
+    # The image ships no USER directive (upstream default is
+    # root) and no entrypoint script, so this package runs it as
+    # 1000:1000 from the start with the wrapper below. The app
+    # only writes to the mounted data folders, /ffmpeg and
+    # /app/temp, all of which the TOS installer chowns to the
+    # app user. No root phase exists at any point and no root
+    # exemption is needed. Verified live in the uid 1000 chroot
+    # harness (see research/terramaster-apps-678.md).
+    user: "1000:1000"
+    # First-start credential wrapper (artalk/filegator
+    # pattern): on first start, generate a random 24-byte admin
+    # password plus a random encryption key and salt, store
+    # them as /app/config/private/initial-credentials.txt
+    # (mode 600, never printed to the log), then hand them to
+    # the server through the upstream-supported environment
+    # variables (ACCOUNT_ADMIN_PASSWORD seeds the admin account
+    # only while it does not exist yet; ENCRYPTION_KEY and
+    # ENCRYPTION_SALT replace the upstream "ChangeMe"
+    # defaults). On later starts the stored values are reused,
+    # so the admin password and the encryption keys survive
+    # restarts and upgrades. Upstream would otherwise seed the
+    # well-known admin/admin password and the literal
+    # "ChangeMe" encryption key and salt. Both the short
+    # (ENCRYPTION_KEY) and the fully qualified
+    # (SECURITY_ENCRYPTION_KEY) variable names are set because
+    # the official docs use the short form while the
+    # configuration key is Memtly:Security:Encryption:Key.
+    # To rotate the admin password, change it in the admin
+    # Settings page; to re-seed from scratch, stop the app,
+    # delete initial-credentials.txt and the database, and
+    # start again.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /app/config/private
+        cred=/app/config/private/initial-credentials.txt
+        if [ ! -s "$$cred" ]; then
+          umask 077
+          pw=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          salt=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          if [ -z "$$pw" ] || [ -z "$$key" ] || [ -z "$$salt" ]; then
+            echo "credential generation failed; refusing to start" >&2
+            exit 1
+          fi
+          printf 'ADMIN_PASSWORD=%s\nENCRYPTION_KEY=%s\nENCRYPTION_SALT=%s\n' "$$pw" "$$key" "$$salt" > "$$cred.tmp"
+          chmod 600 "$$cred.tmp"
+          mv "$$cred.tmp" "$$cred"
+        fi
+        pw=$(sed -n 's/^ADMIN_PASSWORD=//p' "$$cred")
+        key=$(sed -n 's/^ENCRYPTION_KEY=//p' "$$cred")
+        salt=$(sed -n 's/^ENCRYPTION_SALT=//p' "$$cred")
+        if [ -z "$$pw" ] || [ -z "$$key" ] || [ -z "$$salt" ]; then
+          echo "initial credentials file is incomplete; refusing to start" >&2
+          exit 1
+        fi
+        chmod 600 "$$cred"
+        export ACCOUNT_ADMIN_PASSWORD="$$pw"
+        export ENCRYPTION_KEY="$$key"
+        export SECURITY_ENCRYPTION_KEY="$$key"
+        export ENCRYPTION_SALT="$$salt"
+        export SECURITY_ENCRYPTION_SALT="$$salt"
+        cd /app
+        exec dotnet Memtly.Community.dll
+    # Healthcheck sends a real HTTP request to / over bash's
+    # /dev/tcp (the image ships bash but no curl or wget; the
+    # probe returns success only when the start page answers
+    # 200, verified live in the uid 1000 chroot harness) and
+    # fails when nothing listens. The port is a literal 5000,
+    # not a variable, so TOS interpolation cannot empty it.
+    # Kestrel needs about a minute for the first migration, so
+    # start_period is 60s.
+    healthcheck:
+      test: ["CMD", "/usr/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5000; printf 'GET / HTTP/1.0\\r\\n\\r\\n' >&3; head -1 <&3 | grep -q ' 200 '"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19291
+    protocol: http
