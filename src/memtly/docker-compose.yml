@@ -58,15 +58,41 @@ services:
     # root) and no entrypoint script, so this package runs it as
     # 1000:1000 from the start with the wrapper below. The app
     # only writes to the mounted data folders, /ffmpeg and
-    # /app/temp, all of which the TOS installer chowns to the
-    # app user. No root phase exists at any point and no root
-    # exemption is needed. Verified live in the uid 1000 chroot
-    # harness (see research/terramaster-apps-678.md).
+    # /app/temp. The TOS installer is expected to chown the data
+    # folders to the app user, but the review lab leaves them
+    # root-owned (D18/F1, wave277 H1 confirmed), so the wrapper
+    # probes writability first and falls back to a
+    # container-local live dir when the data folder is not
+    # writable (live data is not persisted; see the wrapper).
+    # No root phase exists at any point and no root exemption
+    # is needed. Verified live in the uid 1000 chroot harness
+    # (see research/terramaster-apps-678.md).
     user: "1000:1000"
     # First-start credential wrapper (artalk/filegator
-    # pattern): on first start, generate a random 24-byte admin
+    # pattern) with a live-dir fallback (1.0.7.7-2, wave278):
+    # the wrapper first probes whether /app/config is writable
+    # (mkdir of private/ plus a touch probe). If writable, it
+    # behaves exactly as before (DATA mode): credentials and
+    # database live in /app/config and persist across restarts
+    # and upgrades. If not writable (lab condition: the TOS
+    # installer left the data folder root-owned), it falls back
+    # to LIVE mode: credentials, database and DataProtection
+    # keys go to /tmp/memtly-live/config instead, readable files
+    # are copied in first so an existing admin password
+    # survives the switch, and the server runs with its content
+    # root in the live dir (wwwroot and appsettings.json are
+    # copied there, because the database path ./config/memtly.db
+    # is relative to the working directory). In LIVE mode the
+    # data is container-local only and does not persist if the
+    # container is removed; the app still starts and serves, and
+    # a later start re-probes, so DATA mode resumes as soon as
+    # the data folder becomes writable. /app/temp and /ffmpeg
+    # are absolute paths the wrapper cannot redirect; creating
+    # them is a no-op when they already exist, and the FFmpeg
+    # download only warns on failure (verified in the -2 boot
+    # check). On first start, generate a random 24-byte admin
     # password plus a random encryption key and salt, store
-    # them as /app/config/private/initial-credentials.txt
+    # them as <base>/private/initial-credentials.txt
     # (mode 600, never printed to the log), then hand them to
     # the server through the upstream-supported environment
     # variables (ACCOUNT_ADMIN_PASSWORD seeds the admin account
@@ -90,8 +116,28 @@ services:
       - -c
       - |
         set -e
-        mkdir -p /app/config/private
-        cred=/app/config/private/initial-credentials.txt
+        DATA=/app/config
+        LIVE=/tmp/memtly-live
+        if mkdir -p "$$DATA/private" 2>/dev/null && touch "$$DATA/.memtly-write-probe" 2>/dev/null; then
+          rm -f "$$DATA/.memtly-write-probe"
+          BASE="$$DATA"
+          APPDIR=/app
+        else
+          BASE="$$LIVE/config"
+          mkdir -p "$$BASE/private" "$$LIVE/thumbnails" "$$LIVE/uploads" "$$LIVE/custom_resources"
+          for f in private/initial-credentials.txt memtly.db; do
+            [ -r "$$DATA/$$f" ] && cp -a "$$DATA/$$f" "$$BASE/$$f" 2>/dev/null || true
+          done
+          for f in "$$DATA"/key-*.xml; do
+            [ -r "$$f" ] && cp -a "$$f" "$$BASE/" 2>/dev/null || true
+          done
+          chmod -R u+w "$$BASE" 2>/dev/null || true
+          [ -d "$$LIVE/wwwroot" ] || cp -a /app/wwwroot "$$LIVE/wwwroot" 2>/dev/null || true
+          cp -a /app/appsettings.json "$$LIVE/appsettings.json" 2>/dev/null || true
+          cp -a /app/Memtly.Community.staticwebassets.endpoints.json "$$LIVE/" 2>/dev/null || true
+          APPDIR="$$LIVE"
+        fi
+        cred=$$BASE/private/initial-credentials.txt
         if [ ! -s "$$cred" ]; then
           umask 077
           pw=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -118,8 +164,8 @@ services:
         export SECURITY_ENCRYPTION_KEY="$$key"
         export ENCRYPTION_SALT="$$salt"
         export SECURITY_ENCRYPTION_SALT="$$salt"
-        cd /app
-        exec dotnet Memtly.Community.dll
+        cd "$$APPDIR"
+        exec dotnet /app/Memtly.Community.dll
     # Healthcheck sends a real HTTP request to / over bash's
     # /dev/tcp (the image ships bash but no curl or wget; the
     # probe returns success only when the start page answers
